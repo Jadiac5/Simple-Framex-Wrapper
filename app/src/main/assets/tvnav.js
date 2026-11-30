@@ -70,7 +70,9 @@
     // Fire TV draws the video black when its frame sits in a box clipped to rounded corners (player, trailer).
     ':has(iframe){border-radius:0!important}' +
     // The page's entrance animation leaves a transform that anchors "fixed" popups (the trailer) to the page, not the screen.
-    '[class*="fx-page"]{animation:none!important}';
+    '[class*="fx-page"]{animation:none!important}' +
+    // An ad script stacks empty, invisible full-screen click catchers on top; they read as a modal and hide everything.
+    'body>div[style*="2147483647"]:empty{pointer-events:none!important}';
 
   function addStyle() {
     try {
