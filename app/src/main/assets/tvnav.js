@@ -717,17 +717,21 @@
       if (!fp || !controlsMode) { exitControls(); return; }
       wake(fp.box);
     }, 1200);
-    setTimeout(function () {
+    // The controls fade in and only take pointer events (so only pass the hit test) a few hundred ms after waking.
+    var tries = 0;
+    (function pick() {
       var fp = fullPlayer();
       if (!fp || !controlsMode) return;
-      var cands = collect(fp.box), best = null, i;
+      var cands = collect(fp.box).filter(function (c) { return c.el.tagName !== 'VIDEO'; }), best = null, i;
       for (i = 0; i < cands.length && !best; i++) {
         var lbl = cands[i].el.getAttribute('aria-label');
         if (lbl === 'Pause' || lbl === 'Play') best = cands[i];
       }
       if (!best) best = nearestTo(cands, window.innerWidth / 2, window.innerHeight);
-      if (best) setFocus(best.el, true); else exitControls();
-    }, 90);
+      if (best) setFocus(best.el, true);
+      else if (++tries < 10) setTimeout(pick, 90);
+      else exitControls();
+    })();
   }
 
   function exitControls() {
@@ -890,89 +894,106 @@
     if (e.isTrusted && e.target && isTextLike(e.target)) editEl = e.target;   // a tap / mouse click is a deliberate "type here"
   }, true);
 
-  // The TV mangles the position of a natively fullscreen video (hardware layer, stale geometry). So the player never
-  // uses native fullscreen: the iframe holding it is simply stretched over the whole window in the top page, where the
-  // site's own centred, contained video layout does the rest. The frame is told its element "is fullscreen".
-  if (!IS_TOP) (function () {
+  // The TV mangles the position of a natively fullscreen video (hardware layer, stale geometry: the picture lands in
+  // the top-left corner). So the player never uses native fullscreen: whatever holds it (the player's iframe, or the
+  // site's own player box when the video sits in the page) is simply stretched over the whole window, where the
+  // site's own centred, contained video layout does the rest. The page is told that element "is fullscreen".
+  function fakeFullscreen(hostOf, docs) {
     var host = null, shown = null, saved = null, ancestors = [];
     var ANCESTOR_FIX = [['transform', 'none'], ['filter', 'none'], ['backdrop-filter', 'none'], ['-webkit-backdrop-filter', 'none'],
       ['perspective', 'none'], ['contain', 'none'], ['content-visibility', 'visible'], ['will-change', 'auto'],
       ['translate', 'none'], ['scale', 'none'], ['rotate', 'none'], ['container-type', 'normal'],
       // a filled transform animation (the site's fx-page entrance) traps fixed children even when transform is none
       ['animation', 'none'], ['z-index', '2147483647']];
-    try { host = window.frameElement; if (!host) return; } catch (e) { return; }
-    var pdoc = host.ownerDocument;
-    function define(obj, name, getter) { try { Object.defineProperty(obj, name, { configurable: true, get: getter }); } catch (e) {} }
-    function fire() {
+    // Like the browser: the event starts at the element (players listen there) and bubbles up to its document.
+    function fire(el) {
       ['fullscreenchange', 'webkitfullscreenchange'].forEach(function (n) {
-        try { document.dispatchEvent(new Event(n, { bubbles: true })); } catch (e) {}
-        try { pdoc.dispatchEvent(new Event(n, { bubbles: true })); } catch (e) {}
+        docs.forEach(function (d) {
+          var t = el && el.ownerDocument === d && el.isConnected ? el : d;
+          try { t.dispatchEvent(new Event(n, { bubbles: true })); } catch (e) {}
+        });
       });
     }
+    function restore() {
+      if (!host) return;
+      host.removeAttribute('data-fxtv-fs');
+      if (saved === null) host.removeAttribute('style'); else host.setAttribute('style', saved);
+      ancestors.forEach(function (a) { if (a[1] === null) a[0].removeAttribute('style'); else a[0].setAttribute('style', a[1]); });
+      ancestors = [];
+      host = null;
+    }
     function request() {
-      var el = this;
-      if (!shown) {
-        saved = host.getAttribute('style');
-        host.setAttribute('data-fxtv-fs', '1');
-        host.style.cssText = 'position:fixed!important;top:0!important;left:0!important;right:0!important;bottom:0!important;' +
-          'width:100vw!important;height:100vh!important;max-width:none!important;max-height:none!important;margin:0!important;' +
-          'padding:0!important;border:0!important;transform:none!important;z-index:2147483647!important;background:#000!important;';
+      var el = this, h = hostOf(el);
+      if (!h) return Promise.reject(new TypeError('fullscreen unavailable'));
+      if (host !== h) {
+        restore();
+        host = h;
+        saved = h.getAttribute('style');
+        h.setAttribute('data-fxtv-fs', '1');
+        h.style.cssText = (saved || '') + ';position:fixed!important;inset:0!important;top:0!important;left:0!important;' +
+          'right:0!important;bottom:0!important;width:100vw!important;height:100vh!important;max-width:none!important;' +
+          'max-height:none!important;aspect-ratio:auto!important;margin:0!important;padding:0!important;border:0!important;' +
+          'border-radius:0!important;transform:none!important;z-index:2147483647!important;background:#000!important;';
         // A transformed / filtered / contained ancestor pins a fixed element inside itself, and a low z-index one keeps
-        // it under the header: the frame then sits behind the page (sound, no picture, no input). Neutralise them.
-        ancestors = [];
-        for (var n = host.parentElement; n && n !== pdoc.documentElement; n = n.parentElement) {
+        // it under the header: the player then sits behind the page (sound, no picture, no input). Neutralise them.
+        var root = h.ownerDocument.documentElement;
+        for (var n = h.parentElement; n && n !== root; n = n.parentElement) {
           ancestors.push([n, n.getAttribute('style')]);
           ANCESTOR_FIX.forEach(function (p) { n.style.setProperty(p[0], p[1], 'important'); });
         }
       }
       shown = el;
-      setTimeout(fire, 0);
+      setTimeout(function () { fire(el); }, 0);
+      return Promise.resolve();
+    }
+    function exit() {
+      if (!shown) return Promise.resolve();
+      var was = shown;
+      shown = null;
+      restore();
+      setTimeout(function () { fire(was); }, 0);
       return Promise.resolve();
     }
     Element.prototype.requestFullscreen = request;
     Element.prototype.webkitRequestFullscreen = request;
     Element.prototype.webkitRequestFullScreen = request;
-    function exit() {
-      if (!shown) return Promise.resolve();
-      shown = null;
-      host.removeAttribute('data-fxtv-fs');
-      if (saved === null) host.removeAttribute('style'); else host.setAttribute('style', saved);
-      ancestors.forEach(function (a) { if (a[1] === null) a[0].removeAttribute('style'); else a[0].setAttribute('style', a[1]); });
-      ancestors = [];
-      setTimeout(fire, 0);
-      return Promise.resolve();
-    }
-    Document.prototype.exitFullscreen = exit;
-    Document.prototype.webkitExitFullscreen = exit;
-    Document.prototype.webkitCancelFullScreen = exit;
-    function current() { return shown; }
-    define(Document.prototype, 'fullscreenElement', current);
-    define(Document.prototype, 'webkitFullscreenElement', current);
-    define(Document.prototype, 'webkitCurrentFullScreenElement', current);
-    define(Document.prototype, 'fullscreen', function () { return !!shown; });
-    define(Document.prototype, 'webkitIsFullScreen', function () { return !!shown; });
-    define(Document.prototype, 'fullscreenEnabled', function () { return true; });
-    define(Document.prototype, 'webkitFullscreenEnabled', function () { return true; });
+    return { exit: exit, current: function () { return shown; } };
+  }
+
+  function defineFs(current, exit) {
+    var proto = Document.prototype;
+    function define(name, getter) { try { Object.defineProperty(proto, name, { configurable: true, get: getter }); } catch (e) {} }
+    ['fullscreenElement', 'webkitFullscreenElement', 'webkitCurrentFullScreenElement'].forEach(function (n) { define(n, current); });
+    define('fullscreen', function () { return !!current(); });
+    define('webkitIsFullScreen', function () { return !!current(); });
+    define('fullscreenEnabled', function () { return true; });
+    define('webkitFullscreenEnabled', function () { return true; });
+    proto.exitFullscreen = exit;
+    proto.webkitExitFullscreen = exit;
+    proto.webkitCancelFullScreen = exit;
+  }
+
+  // Player inside a same-origin iframe: the frame element in the parent page is what gets stretched.
+  if (!IS_TOP) (function () {
+    var host = null;
+    try { host = window.frameElement; if (!host) return; } catch (e) { return; }
+    var fs = fakeFullscreen(function () { return host; }, [document, host.ownerDocument]);
+    defineFs(fs.current, fs.exit);
   })();
 
-  // Top page: the player frame stretched over the window (see below) counts as the fullscreen element here too.
+  // Top page: a player in the page itself stretches its own box; a stretched player frame (above) counts as the
+  // fullscreen element here too, and leaving fullscreen is passed on to it.
   if (IS_TOP) (function () {
-    var proto = Document.prototype;
-    function nativeGet(name) { var d = Object.getOwnPropertyDescriptor(proto, name); return d && d.get; }
     function fsFrame() { return document.querySelector('iframe[data-fxtv-fs]'); }
-    ['fullscreenElement', 'webkitFullscreenElement', 'webkitCurrentFullScreenElement'].forEach(function (n) {
-      var g = nativeGet(n);
-      try { Object.defineProperty(proto, n, { configurable: true, get: function () { return (g && g.call(this)) || fsFrame(); } }); } catch (e) {}
-    });
-    var exit = proto.exitFullscreen || proto.webkitExitFullscreen;
-    function leave() {
+    var proto = Document.prototype, nd = Object.getOwnPropertyDescriptor(proto, 'fullscreenElement');
+    var nativeFs = nd && nd.get, nativeExit = proto.exitFullscreen || proto.webkitExitFullscreen;
+    var fs = fakeFullscreen(function (el) { return el === document.documentElement ? null : el; }, [document]);
+    defineFs(function () { return fs.current() || fsFrame() || (nativeFs && nativeFs.call(document)); }, function () {
+      if (fs.current()) return fs.exit();
       var f = fsFrame();
       if (f) { try { return frameWin(f).document.exitFullscreen(); } catch (e) {} }
-      return exit ? exit.call(this) : Promise.resolve();
-    }
-    proto.exitFullscreen = leave;
-    proto.webkitExitFullscreen = leave;
-    proto.webkitCancelFullScreen = leave;
+      return nativeExit && nativeFs && nativeFs.call(document) ? nativeExit.call(document) : Promise.resolve();
+    });
   })();
 
   // A player that fills the screen must never scroll: it has nothing to scroll to, but a focus move, a hidden menu
@@ -1007,6 +1028,7 @@
     var fe = document.fullscreenElement || document.webkitFullscreenElement;
     if (fe) {
       if (!savedScroll) savedScroll = [window.pageXOffset, window.pageYOffset];
+      clearRing();   // the ring would frame the whole screen; cur stays so it comes back on exit
       if ((window.pageXOffset || window.pageYOffset)) { try { window.scrollTo(0, 0); } catch (e) {} noteScroll(document); }
     } else if (savedScroll) {
       var s = savedScroll;
@@ -1016,6 +1038,13 @@
       // Keys would otherwise stay with the now-small player frame: no ring, the D-pad dead. Hand them back to the page.
       var fr = enteredFrame || focusedFrame();
       if (fr) { leaveFrame(); setFocus(fr, true); }
+      else {
+        if (controlsMode) exitControls();   // else its timer drops the ring set below a moment later
+        // A player control may be hidden in the small player: the in-page player itself takes the ring back.
+        var mv = mainVideo();
+        var back = cur && document.documentElement.contains(cur) && !(mv && playerBox(mv).contains(cur)) ? cur : mv;
+        if (back) setFocus(back, true);
+      }
     }
   }
   if (IS_TOP) {
