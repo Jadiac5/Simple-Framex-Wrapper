@@ -1,13 +1,16 @@
-# Simple Framex Wrapper – Android TV app for framextv.cc
+# Simple Framex Wrapper – Android TV app for framextv.app
 
-> Unofficial, open-source and not affiliated with framextv.cc. No content is hosted in this repo; the app just opens the public website in a WebView. Issues and pull requests are welcome, see [CONTRIBUTING.md](CONTRIBUTING.md). MIT licensed.
+> Unofficial, open-source and not affiliated with framextv.app. No content is hosted in this repo; the app just opens the public website in a WebView. Issues and pull requests are welcome, see [CONTRIBUTING.md](CONTRIBUTING.md). MIT licensed.
 
-A small Android TV app (APK) that opens **https://framextv.cc** full screen and lets you drive it with the
+A small Android TV app (APK) that opens **https://framextv.app** full screen and lets you drive it with the
 normal TV remote: arrow keys, OK, Back, play/pause. No mouse cursor.
 
 It is a native `WebView` wrapper (same idea as the AniLo wrapper) plus a spatial-navigation script
 (`app/src/main/assets/tvnav.js`) that is injected into the site and into its player iframe. The website itself
 is not modified and keeps updating on its own.
+
+The site changes its domain ending now and then. The app follows the old address's redirect to a new
+`framextv.*` domain by itself and falls back to the other known addresses if one is dead.
 
 Ready-to-install file: download **`Simple-Framex-Wrapper.apk`** from the [latest release](../../releases/latest).
 

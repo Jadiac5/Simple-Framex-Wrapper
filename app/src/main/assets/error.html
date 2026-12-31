@@ -27,12 +27,13 @@
 </main>
 <script>
 (function () {
-  var home = 'https://framextv.cc/';
+  var SITE = /^https:\/\/([a-z0-9-]+\.)*framextv\.[a-z]+$/;   // the site changes its ending now and then
   var q = new URLSearchParams(location.search);
-  var target = q.get('u') || home;
-  try {
-    if (!/(^|\.)framextv\.(cc|xyz|tech)$/.test(new URL(target).hostname)) target = home;
-  } catch (e) { target = home; }
+  var home = pick(q.get('h'), 'https://framextv.app/');
+  var target = pick(q.get('u'), home);
+  function pick(url, fallback) {
+    try { return SITE.test(new URL(url).origin) ? url : fallback; } catch (e) { return fallback; }
+  }
 
   var detail = q.get('d');
   if (detail) document.getElementById('detail').textContent = detail;

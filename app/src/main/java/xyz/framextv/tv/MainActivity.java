@@ -35,6 +35,7 @@ import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -55,12 +56,19 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Deque;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
- * Thin Android TV shell around https://framextv.cc.
+ * Thin Android TV shell around https://framextv.app.
  *
  * The site has no remote-control support of its own, so the real work happens in
  * assets/tvnav.js, which is injected into every page and drives focus with the D-pad.
@@ -70,11 +78,16 @@ import java.util.Set;
 public class MainActivity extends Activity {
 
     private static final String TAG = "frameXTV";
-    private static final String HOME_URL = "https://framextv.cc/";
     private static final String ERROR_URL = "file:///android_asset/error.html";
-    private static final String[] SITE_DOMAINS = {"framextv.cc", "framextv.xyz", "framextv.tech", "framextv.fun"};
+    /** The site's addresses, current one first. It moves often: older ones usually redirect to the newest. */
+    private static final String[] SITE_DOMAINS =
+            {"framextv.app", "framextv.fun", "framextv.xyz", "framextv.tech", "framextv.cc"};
+    /** Hosts the site may move to by itself, see {@link #adoptMovedSite}. */
+    private static final Pattern MOVED_HOST = Pattern.compile("(?:www\\.)?(framextv\\.[a-z]{2,})");
     private static final String PREFS = "frameXTV";
     private static final String PREF_ZOOM = "zoom";
+    private static final String PREF_MOVED_DOMAIN = "movedDomain";
+    private static final String PREF_MOVED_VERSION = "movedVersion";
     private static final float DEFAULT_ZOOM = 0.75f;
     private static final float[] ZOOM_LEVELS = {0.5f, 0.6f, 0.75f, 0.9f, 1f, 1.25f};
     private static final long DOUBLE_BACK_MS = 2000;
@@ -98,6 +111,13 @@ public class MainActivity extends Activity {
 
     private static final long UPDATE_CHECK_MAX_MS = 8000;
     private boolean siteStarted;
+
+    /** Trusted site domains, best one first: a learned new address (if any) plus {@link #SITE_DOMAINS}. */
+    private final List<String> siteDomains = new ArrayList<>(Arrays.asList(SITE_DOMAINS));
+    /** Addresses still to try while the home page is being opened, null once it is up. */
+    private Deque<String> homeFallbacks;
+    /** True between giving up on one address and loading the next: callbacks in between are about the old one. */
+    private boolean switching;
     private View updateView;
     private Button updateButton;
     private Button updateSkip;
@@ -148,6 +168,7 @@ public class MainActivity extends Activity {
         setContentView(root);
 
         configureSettings();
+        restoreMovedDomain();
         configureNavigationScript();
         webView.setWebViewClient(new SiteClient());
         webView.setWebChromeClient(new SiteChromeClient());
@@ -207,8 +228,79 @@ public class MainActivity extends Activity {
     private void startSite() {
         if (siteStarted || updateView != null) return;
         siteStarted = true;
-        webView.loadUrl(HOME_URL);
+        loadHome();
         webView.requestFocus();
+    }
+
+    // ---------------------------------------------------------------- finding the site
+
+    private String homeUrl() {
+        return "https://" + siteDomains.get(0) + "/";
+    }
+
+    /** Opens the home page; if its address is dead the other known ones are tried in turn. */
+    private void loadHome() {
+        homeFallbacks = new ArrayDeque<>(siteDomains);
+        homeFallbacks.poll();
+        webView.loadUrl(homeUrl());
+    }
+
+    /** Called when the home page did not open. Returns false if there is no other address left to try. */
+    private boolean tryNextHome(String why) {
+        if (homeFallbacks == null) return false;
+        if (switching) return true; // several errors for the same attempt
+        String next = homeFallbacks.poll();
+        if (next == null) {
+            homeFallbacks = null;
+            return false;
+        }
+        Log.i(TAG, "Home page failed (" + why + "), trying " + next);
+        switchTo("https://" + next + "/");
+        return true;
+    }
+
+    /** Drops the current load and opens another address once the old load's callbacks have been delivered. */
+    private void switchTo(String url) {
+        switching = true;
+        handler.post(() -> {
+            webView.stopLoading();
+            handler.post(() -> {
+                switching = false;
+                registerSiteOrigins(); // a newly learned domain needs the script and bridge before it loads
+                webView.loadUrl(url);
+            });
+        });
+    }
+
+    /**
+     * The site changes its top-level domain every few weeks and redirects the old one. Following that redirect
+     * keeps the app working without an update. Only a server redirect to another https "framextv.*" host counts:
+     * navigation always starts on a trusted domain, so only the site's own server can cause one.
+     */
+    private boolean adoptMovedSite(WebResourceRequest request) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N || !request.isRedirect()) return false;
+        Uri uri = request.getUrl();
+        if (!"https".equals(uri.getScheme()) || uri.getHost() == null) return false;
+        Matcher m = MOVED_HOST.matcher(uri.getHost().toLowerCase(Locale.US));
+        if (!m.matches()) return false;
+        String domain = m.group(1);
+        Log.i(TAG, "Site moved to " + domain);
+        siteDomains.add(0, domain);
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putString(PREF_MOVED_DOMAIN, domain)
+                .putString(PREF_MOVED_VERSION, currentVersion())
+                .apply();
+        switchTo(uri.toString());
+        return true;
+    }
+
+    /** A learned address only counts for the version that learned it: an update brings a fresher list. */
+    private void restoreMovedDomain() {
+        SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
+        String domain = p.getString(PREF_MOVED_DOMAIN, null);
+        if (domain == null || !currentVersion().equals(p.getString(PREF_MOVED_VERSION, null))) return;
+        siteDomains.remove(domain);
+        siteDomains.add(0, domain);
     }
 
     private void showUpdateScreen(Updater.Release r) {
@@ -403,8 +495,13 @@ public class MainActivity extends Activity {
             return;
         }
 
+        registerSiteOrigins();
+    }
+
+    /** (Re)binds the bridge and the injected script to {@link #siteDomains}; applies from the next page load. */
+    private void registerSiteOrigins() {
         Set<String> origins = new HashSet<>();
-        for (String d : SITE_DOMAINS) {
+        for (String d : siteDomains) {
             origins.add("https://" + d);
             origins.add("https://*." + d);
         }
@@ -412,6 +509,7 @@ public class MainActivity extends Activity {
         boolean bridgeOk = false;
         if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
             try {
+                WebViewCompat.removeWebMessageListener(webView, "FxTV"); // no-op the first time
                 WebViewCompat.addWebMessageListener(webView, "FxTV", origins,
                         (view, message, sourceOrigin, isMainFrame, replyProxy) ->
                                 handleBridge(message.getData(), isMainFrame));
@@ -425,6 +523,10 @@ public class MainActivity extends Activity {
         }
 
         useDocumentStart = false;
+        if (documentStartHandler != null) {
+            documentStartHandler.remove();
+            documentStartHandler = null;
+        }
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             try {
                 documentStartHandler = WebViewCompat.addDocumentStartJavaScript(webView, navScript, origins);
@@ -532,14 +634,14 @@ public class MainActivity extends Activity {
 
     // ---------------------------------------------------------------- navigation policy
 
-    private static boolean isSiteUrl(Uri uri) {
+    private boolean isSiteUrl(Uri uri) {
         if (uri == null) return false;
         String scheme = uri.getScheme();
         if (!"https".equals(scheme) && !"http".equals(scheme)) return false;
         String host = uri.getHost();
         if (host == null) return false;
         host = host.toLowerCase(Locale.US);
-        for (String d : SITE_DOMAINS) {
+        for (String d : siteDomains) {
             if (host.equals(d) || host.endsWith("." + d)) return true;
         }
         return false;
@@ -555,7 +657,19 @@ public class MainActivity extends Activity {
         public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
             if (!request.isForMainFrame()) return false;
             Uri uri = request.getUrl();
+            String current = view.getUrl();
+            if (isSiteUrl(uri) && current != null && isErrorPage(Uri.parse(current))
+                    && homeUrl().equals(uri.toString())) {
+                handler.post(MainActivity.this::loadHome); // Retry: go through all addresses again
+                return true;
+            }
             if (isSiteUrl(uri) || isErrorPage(uri) || "about".equals(uri.getScheme())) return false;
+            if (adoptMovedSite(request)) return true;
+            if (homeFallbacks != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && request.isRedirect()) {
+                // Redirected somewhere unknown: never leave the user on a black screen.
+                homeFailed(view, "Redirected to " + uri.getHost());
+                return true;
+            }
             // Ad scripts and "open in new tab" links would otherwise take over the whole screen.
             Log.i(TAG, "Blocked navigation to " + uri);
             return true;
@@ -563,6 +677,8 @@ public class MainActivity extends Activity {
 
         @Override
         public void onPageFinished(WebView view, String url) {
+            if (switching) return;
+            if (isSiteUrl(url == null ? null : Uri.parse(url))) homeFallbacks = null;
             splash.setVisibility(View.GONE);
             if (!useDocumentStart && isSiteUrl(url == null ? null : Uri.parse(url))) {
                 view.evaluateJavascript(navScript, null);
@@ -571,14 +687,30 @@ public class MainActivity extends Activity {
 
         @Override
         public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
-            if (!request.isForMainFrame()) return;
+            if (!request.isForMainFrame() || switching) return;
             Uri uri = request.getUrl();
             if (isErrorPage(uri)) return;
             CharSequence desc = error.getDescription();
             if (desc != null && desc.toString().contains("ERR_ABORTED")) return;
+            String why = desc == null ? "" : desc.toString();
+            if (homeFallbacks != null) homeFailed(view, why);
+            else showErrorPage(view, uri.toString(), why);
+        }
+
+        @Override
+        public void onReceivedHttpError(WebView view, WebResourceRequest request, WebResourceResponse response) {
+            // An abandoned domain often still answers, just with a "not found" page.
+            if (request.isForMainFrame()) tryNextHome("HTTP " + response.getStatusCode());
+        }
+
+        private void homeFailed(WebView view, String why) {
+            if (!tryNextHome(why)) showErrorPage(view, homeUrl(), why);
+        }
+
+        private void showErrorPage(WebView view, String url, String why) {
             splash.setVisibility(View.GONE);
-            view.loadUrl(ERROR_URL + "?u=" + Uri.encode(uri.toString())
-                    + "&d=" + Uri.encode(desc == null ? "" : desc.toString()));
+            view.loadUrl(ERROR_URL + "?u=" + Uri.encode(url) + "&h=" + Uri.encode(homeUrl())
+                    + "&d=" + Uri.encode(why));
         }
 
         @Override
@@ -752,7 +884,7 @@ public class MainActivity extends Activity {
                 .setItems(items, (dialog, which) -> {
                     switch (which) {
                         case 0: webView.reload(); break;
-                        case 1: webView.loadUrl(HOME_URL); break;
+                        case 1: loadHome(); break;
                         case 2: handler.post(this::showPageSizeChooser); break;
                         case 3:
                             webView.clearCache(true);
@@ -791,15 +923,7 @@ public class MainActivity extends Activity {
         getSharedPreferences(PREFS, MODE_PRIVATE).edit().putFloat(PREF_ZOOM, zoom).apply();
         try {
             navScript = buildScript();
-            if (useDocumentStart && documentStartHandler != null) {
-                documentStartHandler.remove();
-                Set<String> origins = new HashSet<>();
-                for (String d : SITE_DOMAINS) {
-                    origins.add("https://" + d);
-                    origins.add("https://*." + d);
-                }
-                documentStartHandler = WebViewCompat.addDocumentStartJavaScript(webView, navScript, origins);
-            }
+            registerSiteOrigins();
         } catch (IOException e) {
             Log.e(TAG, "Could not rebuild script", e);
         }
